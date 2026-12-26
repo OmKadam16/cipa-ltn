@@ -1,0 +1,35 @@
+# CiPA-LTN Default Configuration
+
+project:
+  name: cipa-ltn
+  seeds: [42, 1337, 2026]
+
+data:
+  cardiosafe_base_url: "https://raw.githubusercontent.com/AppliedScientific/CardioSafe-benchmark/main"
+  cardiosafe_files:
+    compounds: "data/compounds/compounds.csv"
+    labels: "data/labels/labels_v1.csv"
+    manifest: "data/labels/MANIFEST.json"
+    split_tan70: "data/splits/tan70_v1_1.csv"
+    split_tan60: "data/splits/tan60_v1_1.csv"
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  splits: ["tan70", "tan60"]
+  cipa_tanimoto_cutoff: 0.85
+  fingerprint:
+    type: "morgan"
+    radius: 2
+    n_bits: 2048
+
+labels:
+  regression_cols:
+    - herg_pchembl
+    - nav15_pchembl
+    - cav12_pchembl
+  binary_cols:
+    - herg_blocker_10um
+    - herg_blocker_1um
+    - nav15_blocker
+    - cav12_blocker
+  exploratory_cols:
+    - iks_blocker
