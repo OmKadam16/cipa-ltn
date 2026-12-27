@@ -335,7 +335,12 @@ def _compute_losses(
     total_loss = binary_loss + float(lambda_reg) * regression_loss
     logic_outputs: dict[str, torch.Tensor] | None = None
     if is_ltn:
-        logic_outputs = model.compute_logic_loss(outputs)
+        if hasattr(model, "axiom_loss") and getattr(model.axiom_loss, "mask_pic50_axiom", False):
+            logic_outputs = model.compute_logic_loss(
+                outputs, pchembl_mask=dataset["regression_masks"][batch_indices]
+            )
+        else:
+            logic_outputs = model.compute_logic_loss(outputs)
         total_loss = total_loss + float(lambda_logic) * logic_outputs["loss"]
     return total_loss, binary_loss, regression_loss, logic_outputs
 
@@ -634,6 +639,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Add CiPA Axiom 4: !hERG_10uM -> !TdP_Risk (closes vacuous implication).",
     )
     parser.add_argument(
+        "--mask-pic50-axiom",
+        action="store_true",
+        help=(
+            "Restrict Axiom 3 pIC50-to-probability consistency to rows where "
+            "mask_pchembl == 1 while keeping binary 1uM -> 10uM monotonicity on all rows."
+        ),
+    )
+    parser.add_argument(
         "--run-tag",
         type=str,
         default="",
@@ -811,6 +824,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model_kwargs["use_negative_herg_axiom"] = bool(
             args.use_negative_herg_axiom
         )
+        model_kwargs["mask_pic50_axiom"] = bool(args.mask_pic50_axiom)
     model = build_model(args.model, in_dim, **model_kwargs).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -935,6 +949,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args_dict["axiom_weights"] = list(axiom_weights_value)
     args_dict["detach_channels_for_tdp"] = bool(args.detach_channels_for_tdp)
     args_dict["use_negative_herg_axiom"] = bool(args.use_negative_herg_axiom)
+    args_dict["mask_pic50_axiom"] = bool(args.mask_pic50_axiom)
     args_dict["run_tag"] = run_tag
     checkpoint: dict[str, Any] = {
         "model_state_dict": state_dict_cpu,
@@ -956,6 +971,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "axiom_weights": list(axiom_weights_value),
         "detach_channels_for_tdp": bool(args.detach_channels_for_tdp),
         "use_negative_herg_axiom": bool(args.use_negative_herg_axiom),
+        "mask_pic50_axiom": bool(args.mask_pic50_axiom),
         "run_tag": run_tag,
     }
     checkpoint_path = run_dir / "checkpoint.pt"

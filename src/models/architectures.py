@@ -233,6 +233,7 @@ class CiPALTN(nn.Module):
         pchembl_1um_center: float = 6.0,
         detach_channels_for_tdp: bool = False,
         use_negative_herg_axiom: bool = False,
+        mask_pic50_axiom: bool = False,
         axiom_loss: CiPAAxiomLoss | None = None,
     ) -> None:
         super().__init__()
@@ -251,6 +252,7 @@ class CiPALTN(nn.Module):
                 pchembl_1um_center=pchembl_1um_center,
                 detach_channels_for_tdp=detach_channels_for_tdp,
                 use_negative_herg_axiom=use_negative_herg_axiom,
+                mask_pic50_axiom=mask_pic50_axiom,
             )
         self.axiom_loss = axiom_loss
 
@@ -262,12 +264,15 @@ class CiPALTN(nn.Module):
         return self.backbone(x)
 
     def compute_logic_loss(
-        self, outputs: dict[str, torch.Tensor]
+        self,
+        outputs: dict[str, torch.Tensor],
+        pchembl_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         return self.axiom_loss(
             outputs["binary_probs"],
             outputs["pic50_preds"],
             outputs["tdp_risk_prob"],
+            pchembl_mask=pchembl_mask,
         )
 
 

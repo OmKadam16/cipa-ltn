@@ -624,6 +624,9 @@ def load_trained_model(
         model_kwargs["use_negative_herg_axiom"] = bool(
             _checkpoint_meta(checkpoint, "use_negative_herg_axiom", False)
         )
+        model_kwargs["mask_pic50_axiom"] = bool(
+            _checkpoint_meta(checkpoint, "mask_pic50_axiom", False)
+        )
     model = build_model(model_name, in_dim, **model_kwargs)
     model.load_state_dict(checkpoint["model_state_dict"], strict=True)
     model = model.to(resolve_device(device))
@@ -1121,6 +1124,9 @@ def evaluate_checkpoint(
     }
     if biophysical_metrics is not None:
         metrics["biophysical_cipa28"] = biophysical_metrics
+    metrics["mask_pic50_axiom"] = bool(
+        _checkpoint_meta(checkpoint, "mask_pic50_axiom", False)
+    )
     metrics = sanitize_json(metrics)
     (out_dir / "metrics.json").write_text(
         json.dumps(metrics, indent=2, allow_nan=False) + "\n",

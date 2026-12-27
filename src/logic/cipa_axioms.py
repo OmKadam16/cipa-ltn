@@ -262,6 +262,10 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
         use_negative_herg_axiom: When True, add Axiom 4
             ``!hERG_10uM -> !TdP_Risk`` so non-hERG blockers are not flagged
             as High TdP risk. Default False keeps v1/v2 behavior identical.
+        mask_pic50_axiom: When True and ``pchembl_mask`` is passed to
+            :meth:`forward`, restrict Axiom 3's pIC50-to-probability
+            consistency terms to rows with ``mask_pchembl == 1`` while keeping
+            binary ``1uM -> 10uM`` monotonicity active on all rows.
     """
 
     def __init__(
@@ -274,6 +278,7 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
         temperature: float | None = None,
         detach_channels_for_tdp: bool = False,
         use_negative_herg_axiom: bool = False,
+        mask_pic50_axiom: bool = False,
     ) -> None:
         super().__init__(
             p=p,
@@ -284,6 +289,7 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
         )
         self.detach_channels_for_tdp = bool(detach_channels_for_tdp)
         self.use_negative_herg_axiom = bool(use_negative_herg_axiom)
+        self.mask_pic50_axiom = bool(mask_pic50_axiom)
         self.not_op = fuzzy_ops.NotStandard()
         self.or_op = fuzzy_ops.OrProbSum()
 
@@ -337,6 +343,7 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
         binary_probs: torch.Tensor,
         pic50_preds: torch.Tensor,
         tdp_risk_prob: torch.Tensor,
+        pchembl_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compute CiPA axiom satisfactions and the combined loss.
 
@@ -412,6 +419,20 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
         cons_herg_1 = self._equivalence(herg_1_expected, herg_1)
         cons_nav15_10 = self._equivalence(nav15_10_expected, nav15)
         cons_cav12_10 = self._equivalence(cav12_10_expected, cav12)
+
+        if self.mask_pic50_axiom and pchembl_mask is not None:
+            if pchembl_mask.shape != pic50_matrix.shape:
+                raise ValueError(
+                    "pchembl_mask must have shape "
+                    f"{tuple(pic50_matrix.shape)}, got {tuple(pchembl_mask.shape)}"
+                )
+            pm = (pchembl_mask > 0).to(device=probs.device)
+            ones = torch.ones_like(cons_herg_10)
+            # Masked-out rows map to 1.0 (AndProd identity): exact zero penalty & grad.
+            cons_herg_10 = torch.where(pm[:, 0], cons_herg_10, ones)
+            cons_herg_1 = torch.where(pm[:, 0], cons_herg_1, ones)
+            cons_nav15_10 = torch.where(pm[:, 1], cons_nav15_10, ones)
+            cons_cav12_10 = torch.where(pm[:, 2], cons_cav12_10, ones)
 
         per_sample_axiom3 = self.and_op(
             self.and_op(mono_herg, cons_herg_10),
