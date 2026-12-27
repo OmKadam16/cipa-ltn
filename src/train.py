@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified training CLI for CiPA-LTN baselines and CiPA-LTN (Phase 4).
+"""Unified training CLI for CiPA-LTN baselines and CiPA-LTN (Phases 4-5).
 
 Example:
     python src/train.py --model cipa_ltn --seed 42
@@ -610,6 +610,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Weight on masked MSE regression loss (default: 0.1).",
     )
     parser.add_argument(
+        "--axiom-slope",
+        type=float,
+        default=4.0,
+        help="Logistic slope of pIC50-to-block axioms (default: 4.0).",
+    )
+    parser.add_argument(
+        "--axiom-weights",
+        nargs=3,
+        type=float,
+        default=[1.0, 1.0, 0.2],
+        metavar=("W1", "W2", "W3"),
+        help="Weights for CiPA axioms 1-3 (default: 1.0 1.0 0.2).",
+    )
+    parser.add_argument(
+        "--detach-channels-for-tdp",
+        action="store_true",
+        help="Detach channel heads in CiPA Axioms 1-2 to train TdP only.",
+    )
+    parser.add_argument(
+        "--run-tag",
+        type=str,
+        default="",
+        help="Optional tag inserted in the run directory name (default: empty).",
+    )
+    parser.add_argument(
         "--task-weight-strategy",
         type=str,
         choices=["uniform", "inv_sqrt", "inv_freq", "sqrt"],
@@ -659,6 +684,15 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("lambda_logic must be non-negative")
     if float(args.lambda_reg) < 0.0:
         raise ValueError("lambda_reg must be non-negative")
+    if not math.isfinite(float(args.axiom_slope)) or float(args.axiom_slope) <= 0.0:
+        raise ValueError("axiom_slope must be positive and finite")
+    weights = [float(weight) for weight in args.axiom_weights]
+    if len(weights) != 3:
+        raise ValueError("axiom_weights must have length 3 (axioms 1, 2, 3)")
+    if any((not math.isfinite(weight)) or weight < 0.0 for weight in weights):
+        raise ValueError("axiom_weights must be finite and non-negative")
+    if sum(weights) <= 0.0:
+        raise ValueError("axiom_weights must have a positive sum")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -755,12 +789,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         strategy=args.task_weight_strategy,
     ).to(device=device, dtype=torch.float32)
 
-    model = build_model(
-        args.model,
-        in_dim,
-        hidden_dims=tuple(int(dim) for dim in args.hidden_dims),
-        dropout=float(args.dropout),
-    ).to(device)
+    model_kwargs: dict[str, Any] = {
+        "hidden_dims": tuple(int(dim) for dim in args.hidden_dims),
+        "dropout": float(args.dropout),
+    }
+    if args.model == "baseline_herg_ltn":
+        model_kwargs["slope"] = float(args.axiom_slope)
+    elif args.model == "cipa_ltn":
+        model_kwargs["slope"] = float(args.axiom_slope)
+        model_kwargs["axiom_weights"] = tuple(
+            float(weight) for weight in args.axiom_weights
+        )
+        model_kwargs["detach_channels_for_tdp"] = bool(
+            args.detach_channels_for_tdp
+        )
+    model = build_model(args.model, in_dim, **model_kwargs).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=float(args.lr),
@@ -768,7 +811,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     output_root = Path(args.output_dir).expanduser()
-    run_dir = output_root / f"{args.model}_{split}_seed{args.seed}"
+    run_tag = str(args.run_tag)
+    run_stem = (
+        f"{args.model}_{run_tag}_{split}" if run_tag else f"{args.model}_{split}"
+    )
+    run_dir = output_root / f"{run_stem}_seed{args.seed}"
     run_dir.mkdir(parents=True, exist_ok=True)
 
     print(
@@ -872,9 +919,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     state_dict_cpu = {
         key: value.detach().cpu().clone() for key, value in best_state.items()
     }
+    axiom_weights_value = [float(weight) for weight in args.axiom_weights]
     args_dict = vars(args).copy()
     args_dict["hidden_dims"] = [int(dim) for dim in args.hidden_dims]
     args_dict["epochs"] = int(args.epochs)
+    args_dict["axiom_slope"] = float(args.axiom_slope)
+    args_dict["axiom_weights"] = list(axiom_weights_value)
+    args_dict["detach_channels_for_tdp"] = bool(args.detach_channels_for_tdp)
+    args_dict["run_tag"] = run_tag
     checkpoint: dict[str, Any] = {
         "model_state_dict": state_dict_cpu,
         "model_name": str(args.model),
@@ -891,6 +943,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "args": args_dict,
         "smoke_test": bool(args.smoke_test),
         "test_row_idx": test_row_idx,
+        "axiom_slope": float(args.axiom_slope),
+        "axiom_weights": list(axiom_weights_value),
+        "detach_channels_for_tdp": bool(args.detach_channels_for_tdp),
+        "run_tag": run_tag,
     }
     checkpoint_path = run_dir / "checkpoint.pt"
     torch.save(checkpoint, checkpoint_path)

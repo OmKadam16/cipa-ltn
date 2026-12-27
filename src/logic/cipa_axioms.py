@@ -249,6 +249,9 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
         pchembl_10um_center: Center of the 10 µM block sigmoid (default 5.0).
         pchembl_1um_center: Center of the 1 µM block sigmoid (default 6.0).
         temperature: Optional temperature; when given, ``slope = 1 / temperature``.
+        detach_channels_for_tdp: When True, detach the channel probabilities
+            used by Axioms 1 and 2 so logic gradients train ``tdp_risk_prob``
+            only and do not distort the channel heads. Axiom 3 is unchanged.
     """
 
     def __init__(
@@ -259,6 +262,7 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
         pchembl_10um_center: float = 5.0,
         pchembl_1um_center: float = 6.0,
         temperature: float | None = None,
+        detach_channels_for_tdp: bool = False,
     ) -> None:
         super().__init__(
             p=p,
@@ -267,6 +271,7 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
             pchembl_1um_center=pchembl_1um_center,
             temperature=temperature,
         )
+        self.detach_channels_for_tdp = bool(detach_channels_for_tdp)
         self.not_op = fuzzy_ops.NotStandard()
         self.or_op = fuzzy_ops.OrProbSum()
 
@@ -345,16 +350,22 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
         cav12 = _clamp01(probs[:, 3])
         tdp = _clamp01(tdp)
 
+        # Axioms 1 and 2 use detached channel tensors when requested so logic
+        # gradients train the TdP head without distorting Nav1.5/Cav1.2 heads.
+        h10_tdp = herg_10.detach() if self.detach_channels_for_tdp else herg_10
+        n15_tdp = nav15.detach() if self.detach_channels_for_tdp else nav15
+        c12_tdp = cav12.detach() if self.detach_channels_for_tdp else cav12
+
         # Axiom 1: pure hERG block (no inward current compensation) implies TdP risk.
         pure_antecedent = self.and_op(
-            self.and_op(herg_10, self.not_op(nav15)), self.not_op(cav12)
+            self.and_op(h10_tdp, self.not_op(n15_tdp)), self.not_op(c12_tdp)
         )
         pure_implication = self.implies_op(pure_antecedent, tdp)
         sat_axiom1 = self._forall(pure_implication)
 
         # Axiom 2: hERG block with inward current block attenuates TdP risk.
-        inward_current = self.or_op(cav12, nav15)
-        cancellation_antecedent = self.and_op(herg_10, inward_current)
+        inward_current = self.or_op(c12_tdp, n15_tdp)
+        cancellation_antecedent = self.and_op(h10_tdp, inward_current)
         cancellation_implication = self.implies_op(
             cancellation_antecedent, self.not_op(tdp)
         )

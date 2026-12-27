@@ -5,8 +5,10 @@ Provides reusable helpers for:
   * train-fold-only descriptor scaling (``fit_descriptor_scaler``);
   * batched model inference (``predict_model``);
   * masked per-channel test metrics (AUROC, AUPRC, Brier, RMSE, Pearson r);
-  * held-out FDA CiPA 28 clinical evaluation and the 6-drug case study;
-  * multi-run multi-seed aggregation into ``summary_table.csv`` / ``.md``.
+  * held-out FDA CiPA 28 clinical evaluation (learned TdP head plus post-hoc
+    ``biophysical_risk`` baseline) and the 6-drug case study;
+  * multi-run multi-seed aggregation into ``summary_table.csv`` / ``.md``
+    grouped by ``(model, run_tag, split)``.
 
 CLI examples:
     python src/evaluate.py --checkpoint results/cipa_ltn_tan70_seed42/checkpoint.pt
@@ -69,6 +71,9 @@ CLINICAL_METRIC_KEYS: tuple[str, ...] = (
     "binary_macro_f1_elevated_vs_low",
     "auroc_high_vs_low",
     "auroc_elevated_vs_low",
+)
+BIOPHYSICAL_METRIC_KEYS: tuple[str, ...] = tuple(
+    f"bio_{key}" for key in CLINICAL_METRIC_KEYS
 )
 BINARY_METRIC_KEYS: tuple[str, ...] = ("auroc", "auprc", "brier")
 REGRESSION_METRIC_KEYS: tuple[str, ...] = ("rmse", "pearson_r")
@@ -571,6 +576,16 @@ def _load_checkpoint(path: str | Path) -> dict[str, Any]:
     return checkpoint
 
 
+def _checkpoint_meta(checkpoint: dict[str, Any], key: str, default: Any) -> Any:
+    """Read top-level checkpoint metadata, falling back to ``checkpoint['args']``."""
+    if key in checkpoint:
+        return checkpoint[key]
+    args_meta = checkpoint.get("args")
+    if isinstance(args_meta, dict) and key in args_meta:
+        return args_meta[key]
+    return default
+
+
 def load_trained_model(
     checkpoint: dict[str, Any],
     device: str | torch.device = "auto",
@@ -587,12 +602,26 @@ def load_trained_model(
         hidden_dims = (hidden_dims,)
     hidden_dims = tuple(int(h) for h in hidden_dims)
     dropout = float(checkpoint.get("dropout", 0.2))
-    model = build_model(
-        model_name,
-        in_dim,
-        hidden_dims=hidden_dims,
-        dropout=dropout,
-    )
+
+    model_kwargs: dict[str, Any] = {
+        "hidden_dims": hidden_dims,
+        "dropout": dropout,
+    }
+    model_key = model_name.strip().lower()
+    if model_key in ("baseline_herg_ltn", "cipa_ltn"):
+        # Old v1 checkpoints lack these keys; fall back to the v1 defaults.
+        model_kwargs["slope"] = float(
+            _checkpoint_meta(checkpoint, "axiom_slope", 1.0)
+        )
+    if model_key == "cipa_ltn":
+        weights = _checkpoint_meta(checkpoint, "axiom_weights", None)
+        if weights is not None:
+            weights = tuple(float(weight) for weight in weights)
+        model_kwargs["axiom_weights"] = weights
+        model_kwargs["detach_channels_for_tdp"] = bool(
+            _checkpoint_meta(checkpoint, "detach_channels_for_tdp", False)
+        )
+    model = build_model(model_name, in_dim, **model_kwargs)
     model.load_state_dict(checkpoint["model_state_dict"], strict=True)
     model = model.to(resolve_device(device))
     model.eval()
@@ -982,6 +1011,20 @@ def evaluate_checkpoint(
     cipa_metrics = compute_cipa28_clinical_metrics(
         cipa_predictions, threshold=threshold
     )
+    biophysical_metrics: dict[str, float | None] | None = None
+    if has_tdp_head:
+        biophysical_frame = cipa_predictions.loc[
+            :, ["tdp_risk", "tdp_risk_prob"]
+        ].copy()
+        biophysical_frame["tdp_risk_prob"] = pd.to_numeric(
+            cipa_predictions["biophysical_risk"], errors="coerce"
+        ).to_numpy(dtype=np.float64)
+        raw_bio = compute_cipa28_clinical_metrics(
+            biophysical_frame, threshold=threshold
+        )
+        biophysical_metrics = {
+            f"bio_{key}": raw_bio[key] for key in CLINICAL_METRIC_KEYS
+        }
     case_study = build_case_study(cipa_predictions)
 
     out_dir = (
@@ -1025,6 +1068,18 @@ def evaluate_checkpoint(
         "model": model_name,
         "split": split,
         "seed": seed,
+        "run_tag": str(
+            _checkpoint_meta(checkpoint, "run_tag", "") or ""
+        ),
+        "axiom_slope": sanitize_json(
+            _checkpoint_meta(checkpoint, "axiom_slope", None)
+        ),
+        "axiom_weights": sanitize_json(
+            _checkpoint_meta(checkpoint, "axiom_weights", None)
+        ),
+        "detach_channels_for_tdp": bool(
+            _checkpoint_meta(checkpoint, "detach_channels_for_tdp", False)
+        ),
         "threshold": threshold,
         "tdp_threshold": threshold,
         "checkpoint": str(checkpoint_path),
@@ -1058,6 +1113,8 @@ def evaluate_checkpoint(
         "auroc_high_vs_low": cipa_metrics["auroc_high_vs_low"],
         "auroc_elevated_vs_low": cipa_metrics["auroc_elevated_vs_low"],
     }
+    if biophysical_metrics is not None:
+        metrics["biophysical_cipa28"] = biophysical_metrics
     metrics = sanitize_json(metrics)
     (out_dir / "metrics.json").write_text(
         json.dumps(metrics, indent=2, allow_nan=False) + "\n",
@@ -1126,6 +1183,15 @@ def _clinical_value(metrics: dict[str, Any], key: str) -> float | None:
     return _maybe_float(metrics.get(key))
 
 
+def _biophysical_value(metrics: dict[str, Any], key: str) -> float | None:
+    bio = metrics.get("biophysical_cipa28")
+    if isinstance(bio, dict):
+        value = _maybe_float(bio.get(key))
+        if value is not None:
+            return value
+    return _maybe_float(metrics.get(key))
+
+
 def _load_metrics_record(path: Path) -> dict[str, Any] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -1151,9 +1217,13 @@ def _load_metrics_record(path: Path) -> dict[str, Any] | None:
         seed_int = int(seed) if seed is not None else 0
     except (TypeError, ValueError):
         seed_int = 0
+    run_tag = data.get("run_tag", "")
+    if run_tag is None:
+        run_tag = ""
     return {
         "metrics": data,
         "model": str(model),
+        "run_tag": str(run_tag),
         "split": str(split),
         "seed": seed_int,
     }
@@ -1168,13 +1238,17 @@ def aggregate_results(
     results_path = Path(results_dir).expanduser()
     metric_files = sorted(results_path.glob("*/metrics.json"))
     records: list[dict[str, Any]] = []
+    has_run_tag_key = False
     for metrics_path in metric_files:
         loaded = _load_metrics_record(metrics_path)
         if loaded is None:
             continue
         metrics = loaded["metrics"]
+        if "run_tag" in metrics:
+            has_run_tag_key = True
         row: dict[str, Any] = {
             "model": loaded["model"],
+            "run_tag": loaded["run_tag"],
             "split": loaded["split"],
             "seed": loaded["seed"],
         }
@@ -1186,6 +1260,8 @@ def aggregate_results(
                 row[f"{head}_{metric}"] = _regression_value(metrics, head, metric)
         for key in CLINICAL_METRIC_KEYS:
             row[key] = _clinical_value(metrics, key)
+        for key in BIOPHYSICAL_METRIC_KEYS:
+            row[key] = _biophysical_value(metrics, key)
         records.append(row)
 
     metric_columns = (
@@ -1196,13 +1272,19 @@ def aggregate_results(
             for metric in REGRESSION_METRIC_KEYS
         ]
         + list(CLINICAL_METRIC_KEYS)
+        + list(BIOPHYSICAL_METRIC_KEYS)
     )
-    base_columns = ["model", "split", "n_seeds", "seeds"] + metric_columns
+    key_columns = (
+        ["model", "run_tag", "split", "n_seeds", "seeds"]
+        if has_run_tag_key
+        else ["model", "split", "n_seeds", "seeds"]
+    )
+    base_columns = key_columns + metric_columns
 
     summary_rows: list[dict[str, Any]] = []
     if records:
         raw_df = pd.DataFrame(records)
-        grouped = raw_df.groupby(["model", "split"], sort=False)
+        grouped = raw_df.groupby(["model", "run_tag", "split"], sort=False)
         model_order = {name: index for index, name in enumerate(MODEL_NAMES)}
         group_items = sorted(
             grouped,
@@ -1210,12 +1292,14 @@ def aggregate_results(
                 model_order.get(str(item[0][0]), len(model_order)),
                 str(item[0][0]),
                 str(item[0][1]),
+                str(item[0][2]),
             ),
         )
-        for (model, split), group in group_items:
+        for (model, run_tag, split), group in group_items:
             seeds = sorted({int(value) for value in group["seed"].tolist()})
             row: dict[str, Any] = {
                 "model": str(model),
+                "run_tag": str(run_tag),
                 "split": str(split),
                 "n_seeds": len(seeds),
                 "seeds": ",".join(str(seed) for seed in seeds),

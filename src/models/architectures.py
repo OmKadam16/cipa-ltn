@@ -231,6 +231,7 @@ class CiPALTN(nn.Module):
         temperature: float | None = None,
         pchembl_10um_center: float = 5.0,
         pchembl_1um_center: float = 6.0,
+        detach_channels_for_tdp: bool = False,
         axiom_loss: CiPAAxiomLoss | None = None,
     ) -> None:
         super().__init__()
@@ -247,6 +248,7 @@ class CiPALTN(nn.Module):
                 temperature=temperature,
                 pchembl_10um_center=pchembl_10um_center,
                 pchembl_1um_center=pchembl_1um_center,
+                detach_channels_for_tdp=detach_channels_for_tdp,
             )
         self.axiom_loss = axiom_loss
 
