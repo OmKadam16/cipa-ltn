@@ -621,6 +621,9 @@ def load_trained_model(
         model_kwargs["detach_channels_for_tdp"] = bool(
             _checkpoint_meta(checkpoint, "detach_channels_for_tdp", False)
         )
+        model_kwargs["use_negative_herg_axiom"] = bool(
+            _checkpoint_meta(checkpoint, "use_negative_herg_axiom", False)
+        )
     model = build_model(model_name, in_dim, **model_kwargs)
     model.load_state_dict(checkpoint["model_state_dict"], strict=True)
     model = model.to(resolve_device(device))
@@ -1079,6 +1082,9 @@ def evaluate_checkpoint(
         ),
         "detach_channels_for_tdp": bool(
             _checkpoint_meta(checkpoint, "detach_channels_for_tdp", False)
+        ),
+        "use_negative_herg_axiom": bool(
+            _checkpoint_meta(checkpoint, "use_negative_herg_axiom", False)
         ),
         "threshold": threshold,
         "tdp_threshold": threshold,

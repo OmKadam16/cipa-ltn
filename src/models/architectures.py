@@ -232,6 +232,7 @@ class CiPALTN(nn.Module):
         pchembl_10um_center: float = 5.0,
         pchembl_1um_center: float = 6.0,
         detach_channels_for_tdp: bool = False,
+        use_negative_herg_axiom: bool = False,
         axiom_loss: CiPAAxiomLoss | None = None,
     ) -> None:
         super().__init__()
@@ -249,6 +250,7 @@ class CiPALTN(nn.Module):
                 pchembl_10um_center=pchembl_10um_center,
                 pchembl_1um_center=pchembl_1um_center,
                 detach_channels_for_tdp=detach_channels_for_tdp,
+                use_negative_herg_axiom=use_negative_herg_axiom,
             )
         self.axiom_loss = axiom_loss
 

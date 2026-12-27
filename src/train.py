@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified training CLI for CiPA-LTN baselines and CiPA-LTN (Phases 4-5).
+"""Unified training CLI for CiPA-LTN baselines and CiPA-LTN (Phases 4-6).
 
 Example:
     python src/train.py --model cipa_ltn --seed 42
@@ -629,6 +629,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Detach channel heads in CiPA Axioms 1-2 to train TdP only.",
     )
     parser.add_argument(
+        "--use-negative-herg-axiom",
+        action="store_true",
+        help="Add CiPA Axiom 4: !hERG_10uM -> !TdP_Risk (closes vacuous implication).",
+    )
+    parser.add_argument(
         "--run-tag",
         type=str,
         default="",
@@ -803,6 +808,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         model_kwargs["detach_channels_for_tdp"] = bool(
             args.detach_channels_for_tdp
         )
+        model_kwargs["use_negative_herg_axiom"] = bool(
+            args.use_negative_herg_axiom
+        )
     model = build_model(args.model, in_dim, **model_kwargs).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -926,6 +934,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args_dict["axiom_slope"] = float(args.axiom_slope)
     args_dict["axiom_weights"] = list(axiom_weights_value)
     args_dict["detach_channels_for_tdp"] = bool(args.detach_channels_for_tdp)
+    args_dict["use_negative_herg_axiom"] = bool(args.use_negative_herg_axiom)
     args_dict["run_tag"] = run_tag
     checkpoint: dict[str, Any] = {
         "model_state_dict": state_dict_cpu,
@@ -946,6 +955,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "axiom_slope": float(args.axiom_slope),
         "axiom_weights": list(axiom_weights_value),
         "detach_channels_for_tdp": bool(args.detach_channels_for_tdp),
+        "use_negative_herg_axiom": bool(args.use_negative_herg_axiom),
         "run_tag": run_tag,
     }
     checkpoint_path = run_dir / "checkpoint.pt"

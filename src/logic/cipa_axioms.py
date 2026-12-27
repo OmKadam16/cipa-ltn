@@ -236,22 +236,32 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
          ``hERG_1uM -> hERG_10uM`` plus per-channel consistency between
          sigmoid-mapped predicted pIC50 (centers 5.0 for 10 µM, plus 6.0 for
          hERG 1 µM) and predicted block probabilities for hERG, Nav1.5, Cav1.2.
+      4. ``sat_axiom4`` (optional, ``use_negative_herg_axiom=True``):
+         ``!hERG_10uM -> !TdP_Risk``. Closes the vacuous implication when
+         Axioms 1 and 2 have ``hERG_10uM`` in their antecedent.
 
-    The three axiom satisfactions are aggregated with ``SatAgg``
+    The axiom satisfactions are aggregated with ``SatAgg``
     (``AggregPMeanError``). When ``axiom_weights`` is provided, the loss uses
     the equivalent weighted generalization of ``SatAgg``'s p-mean-error:
     ``1 - (sum_i w_i (1 - s_i)^p)^(1/p)`` with normalized weights ``sum_i w_i = 1``.
 
     Args:
         p: Exponent for ``AggregPMeanError`` (default 2).
-        axiom_weights: Optional length-3 non-negative weights for axioms 1-3.
+        axiom_weights: Optional non-negative weights for axioms 1-3, or 1-4
+            when ``use_negative_herg_axiom=True``. With the flag enabled and
+            length-3 weights, a weight of 1.0 is appended for Axiom 4 (equal
+            to Axioms 1 and 2) before normalizing.
         slope: Logistic slope (inverse temperature) of the pIC50 sigmoids.
         pchembl_10um_center: Center of the 10 µM block sigmoid (default 5.0).
         pchembl_1um_center: Center of the 1 µM block sigmoid (default 6.0).
         temperature: Optional temperature; when given, ``slope = 1 / temperature``.
         detach_channels_for_tdp: When True, detach the channel probabilities
-            used by Axioms 1 and 2 so logic gradients train ``tdp_risk_prob``
-            only and do not distort the channel heads. Axiom 3 is unchanged.
+            used by Axioms 1, 2, and 4 so logic gradients train
+            ``tdp_risk_prob`` only and do not distort the channel heads.
+            Axiom 3 is unchanged.
+        use_negative_herg_axiom: When True, add Axiom 4
+            ``!hERG_10uM -> !TdP_Risk`` so non-hERG blockers are not flagged
+            as High TdP risk. Default False keeps v1/v2 behavior identical.
     """
 
     def __init__(
@@ -263,6 +273,7 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
         pchembl_1um_center: float = 6.0,
         temperature: float | None = None,
         detach_channels_for_tdp: bool = False,
+        use_negative_herg_axiom: bool = False,
     ) -> None:
         super().__init__(
             p=p,
@@ -272,37 +283,46 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
             temperature=temperature,
         )
         self.detach_channels_for_tdp = bool(detach_channels_for_tdp)
+        self.use_negative_herg_axiom = bool(use_negative_herg_axiom)
         self.not_op = fuzzy_ops.NotStandard()
         self.or_op = fuzzy_ops.OrProbSum()
 
         if axiom_weights is None:
-            self.axiom_weights: tuple[float, float, float] | None = None
+            self.axiom_weights: tuple[float, ...] | None = None
         else:
             weights = [float(w) for w in axiom_weights]
-            if len(weights) != 3:
+            if self.use_negative_herg_axiom:
+                if len(weights) == 3:
+                    weights.append(1.0)
+                if len(weights) != 4:
+                    raise ValueError(
+                        "axiom_weights must have length 3 or 4 "
+                        "(axioms 1, 2, 3, 4)"
+                    )
+            elif len(weights) != 3:
                 raise ValueError("axiom_weights must have length 3 (axioms 1, 2, 3)")
             if any((not torch.isfinite(torch.tensor(w)).item()) or w < 0 for w in weights):
                 raise ValueError("axiom_weights must be finite and non-negative")
             total = float(sum(weights))
             if total <= 0.0:
                 raise ValueError("axiom_weights must have a positive sum")
-            self.axiom_weights = (
-                weights[0] / total,
-                weights[1] / total,
-                weights[2] / total,
-            )
+            self.axiom_weights = tuple(weight / total for weight in weights)
 
     def _aggregate_axioms(
         self,
         sat_axiom1: torch.Tensor,
         sat_axiom2: torch.Tensor,
         sat_axiom3: torch.Tensor,
+        sat_axiom4: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        axioms = [sat_axiom1, sat_axiom2, sat_axiom3]
+        if sat_axiom4 is not None:
+            axioms.append(sat_axiom4)
         if self.axiom_weights is None:
-            return self._sat_agg_scalars(sat_axiom1, sat_axiom2, sat_axiom3)
+            return self._sat_agg_scalars(*axioms)
         # Weighted generalization of SatAgg's AggregPMeanError(p) with
         # normalized weights summing to 1 (matches SatAgg when all weights equal).
-        scores = torch.stack([sat_axiom1, sat_axiom2, sat_axiom3])
+        scores = torch.stack(axioms)
         weights = torch.as_tensor(
             self.axiom_weights, dtype=scores.dtype, device=scores.device
         )
@@ -329,7 +349,8 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
 
         Returns:
             Dict with scalar tensors ``loss``, ``sat_total``, ``sat_axiom1``,
-            ``sat_axiom2``, and ``sat_axiom3``, all in ``[0, 1]``.
+            ``sat_axiom2``, and ``sat_axiom3``, all in ``[0, 1]``. When
+            ``use_negative_herg_axiom=True``, also ``sat_axiom4``.
         """
         probs = _as_prob_matrix(binary_probs, 4, "CiPAAxiomLoss.binary_probs")
         pic50_matrix = _as_pic50_matrix(
@@ -350,8 +371,8 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
         cav12 = _clamp01(probs[:, 3])
         tdp = _clamp01(tdp)
 
-        # Axioms 1 and 2 use detached channel tensors when requested so logic
-        # gradients train the TdP head without distorting Nav1.5/Cav1.2 heads.
+        # Axioms 1, 2, and 4 use detached channel tensors when requested so
+        # logic gradients train the TdP head without distorting channel heads.
         h10_tdp = herg_10.detach() if self.detach_channels_for_tdp else herg_10
         n15_tdp = nav15.detach() if self.detach_channels_for_tdp else nav15
         c12_tdp = cav12.detach() if self.detach_channels_for_tdp else cav12
@@ -401,14 +422,27 @@ class CiPAAxiomLoss(_BaseAxiomLoss):
         )
         sat_axiom3 = self._forall(per_sample_axiom3)
 
-        sat_total = self._aggregate_axioms(sat_axiom1, sat_axiom2, sat_axiom3)
-        return {
+        sat_axiom4: torch.Tensor | None = None
+        if self.use_negative_herg_axiom:
+            # Axiom 4: non-hERG blockers should not be flagged as High TdP risk.
+            neg_herg_implication = self.implies_op(
+                self.not_op(h10_tdp), self.not_op(tdp)
+            )
+            sat_axiom4 = self._forall(neg_herg_implication)
+
+        sat_total = self._aggregate_axioms(
+            sat_axiom1, sat_axiom2, sat_axiom3, sat_axiom4
+        )
+        outputs = {
             "loss": 1.0 - sat_total,
             "sat_total": sat_total,
             "sat_axiom1": sat_axiom1,
             "sat_axiom2": sat_axiom2,
             "sat_axiom3": sat_axiom3,
         }
+        if sat_axiom4 is not None:
+            outputs["sat_axiom4"] = sat_axiom4
+        return outputs
 
 
 @torch.no_grad()
